@@ -657,6 +657,35 @@ void Qwen4::load_geometry() {
                                      "suffix), not \"" + opt_.dense_requant + "\"");
         guess_type_ = dense_type_;
     }
+    // Opt-in STRATA_POLY_DENSE_REQUANT_ONLY=hc,shexp,gdn,attn,mtp (any of them, comma separated): --dense-requant
+    // requantizes only those classes; the rest keep the file's types (unset or "all": every class, as before).
+    dense_classes_ = kDenseAll;
+    if (const char* v = std::getenv("STRATA_POLY_DENSE_REQUANT_ONLY"); v && *v && dense_type_) {
+        uint32_t mask = 0;
+        std::string list(v);
+        size_t at = 0;
+        while (at <= list.size()) {
+            const size_t end = std::min(list.find(',', at), list.size());
+            std::string name = list.substr(at, end - at);
+            for (char& c : name)
+                if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+            if (name == "hc") mask |= kDenseHc;
+            else if (name == "shexp") mask |= kDenseShexp;
+            else if (name == "gdn") mask |= kDenseGdn;
+            else if (name == "attn") mask |= kDenseAttn;
+            else if (name == "mtp") mask |= kDenseMtp;
+            else if (name == "all") mask |= kDenseAll;
+            else if (!name.empty())
+                throw std::runtime_error("STRATA_POLY_DENSE_REQUANT_ONLY takes hc, shexp, gdn, attn, mtp or all "
+                                         "(comma separated), not \"" + name + "\"");
+            at = end + 1;
+        }
+        if (mask == 0) throw std::runtime_error("STRATA_POLY_DENSE_REQUANT_ONLY names no class");
+        dense_classes_ = mask;
+        std::fprintf(stderr, "strata-poly: dense requant classes (STRATA_POLY_DENSE_REQUANT_ONLY):%s%s%s%s%s\n",
+                     mask & kDenseHc ? " hc" : "", mask & kDenseShexp ? " shexp" : "", mask & kDenseGdn ? " gdn" : "",
+                     mask & kDenseAttn ? " attn" : "", mask & kDenseMtp ? " mtp" : "");
+    }
 
     // Opt-in Looped Qwen4 sidecar (--loop-adapter)
     loop_host_.reset();
@@ -818,7 +847,7 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         const std::string s = tname(suf);
         return il >= 0 ? blk(il, s.c_str()) : s;
     };
-    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
+    const Want dense_mat = dense_want(kDenseHc);
     GrWeights w{};
     const Want hc_want = hc_fp8_active() ? kHcFp8 : dense_mat;
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
@@ -837,7 +866,7 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
 void Qwen4::load_layer(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
-    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
+    const Want dense_mat = dense_want(rec_layers_[(size_t) il] ? kDenseGdn : kDenseAttn);
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
     auto dmat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, dense_mat); };
@@ -974,7 +1003,7 @@ void Qwen4::load_drafter() {
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
     };
-    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, dense_type_ ? kGuessMat : kAnyMat);
+    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, dense_want(kDenseMtp));
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);

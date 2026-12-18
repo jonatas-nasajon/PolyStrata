@@ -6,6 +6,15 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(_WIN32) && defined(_MSC_VER)   // --pin-workers on Windows (std::thread's native_handle() is a HANDLE)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "strata/platform/cpu_relax.hpp"
 #include "strata/quant/act.hpp"
@@ -53,6 +62,28 @@ constexpr int kSpinCheckBatch = 256;       // check steady_clock every 256 pause
 // Time-based hybrid spin-wait budget in microseconds (STRATA_POLY_CPU_SPIN_US).
 // Bridges GPU layer/draft gaps (0.5-2.0 ms) so Windows 11 workers avoid OS WaitOnAddress wake jitter across 40 layers/step.
 // Set STRATA_POLY_CPU_SPIN_US=0 to revert to legacy fixed kSpinsBeforeSleep.
+// STRATA_POLY_CPU_GU_ROWS (4..kRowsPerTask, a multiple of kRowsStep) and STRATA_POLY_CPU_DOWN_ROWS (4..128, a
+// multiple of 4): the most gate and up rows a task takes, and the down rows a task takes (opt-in; unset, they are
+// kRowsPerTask and kRowsPerDownTask).  Smaller tasks shorten the last round of a layer, where a hybrid CPU's
+// efficiency cores (a task takes them longer) finish after the performance cores.
+int env_rows(const char* name, int low, int high, int step, int fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    const long n = std::strtol(v, nullptr, 10);
+    if (n < low || n > high) return fallback;
+    return std::max(low, (int) (n - n % step));
+}
+
+int cpu_gu_rows() noexcept {
+    static const int rows = env_rows("STRATA_POLY_CPU_GU_ROWS", kRowsStep, kRowsPerTask, kRowsStep, kRowsPerTask);
+    return rows;
+}
+
+int cpu_down_rows() noexcept {
+    static const int rows = env_rows("STRATA_POLY_CPU_DOWN_ROWS", 4, 128, 4, kRowsPerDownTask);
+    return rows;
+}
+
 int64_t cpu_spin_us() noexcept {
     static const int64_t us = []() -> int64_t {
         const char* v = std::getenv("STRATA_POLY_CPU_SPIN_US");
@@ -276,6 +307,20 @@ int Workers::pin(const std::vector<int>& cpus) {
         if (pthread_setaffinity_np(th_[i].native_handle(), sizeof set, &set) == 0) ++done;
     }
     return done;
+#elif defined(_WIN32) && defined(_MSC_VER)
+    // A CPU's number is its processor group times 64 plus its place in the group, as cpu_slots() numbers them (on a
+    // machine of one group, the numbers Task Manager shows).  Only with --pin-workers: by default the scheduler
+    // places the threads, as before.
+    int done = 0;
+    for (size_t i = 0; i < th_.size(); ++i) {
+        const int c = cpus[i % cpus.size()];
+        if (c < 0) continue;
+        GROUP_AFFINITY ga{};
+        ga.Group = (WORD) (c / 64);
+        ga.Mask = (KAFFINITY) 1 << (c % 64);
+        if (SetThreadGroupAffinity((HANDLE) th_[i].native_handle(), &ga, nullptr)) ++done;
+    }
+    return done;
 #else
     return 0;
 #endif
@@ -370,6 +415,46 @@ std::vector<CpuSlot> cpu_slots() {
         read_int(dir + "physical_package_id", pkg);
         out.push_back({c, pkg * 65536 + core, std::find(atom.begin(), atom.end(), c) != atom.end()});
     }
+#elif defined(_WIN32) && defined(_MSC_VER)
+    // Windows: the cores from GetLogicalProcessorInformationEx(); a hybrid CPU's efficiency cores are the ones whose
+    // EfficiencyClass is below the highest (where every core has the same class, none is).  CPU numbers as pin()'s.
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return out;
+    std::vector<uint8_t> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                          reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data()), &len))
+        return out;
+    DWORD_PTR may = 0, sys = 0;   // the CPUs of the process's first group it may run on
+    const bool have_may = GetProcessAffinityMask(GetCurrentProcess(), &may, &sys) != 0;
+    USHORT first_group = 0, groups = 1;
+    if (!GetProcessGroupAffinity(GetCurrentProcess(), &groups, &first_group)) first_group = 0;
+    struct Core {
+        BYTE eff;
+        std::vector<int> cpus;
+    };
+    std::vector<Core> cores;
+    BYTE top = 0;
+    for (DWORD off = 0; off < len;) {
+        const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (p->Size == 0) break;
+        if (p->Relationship == RelationProcessorCore) {
+            Core core{p->Processor.EfficiencyClass, {}};
+            for (WORD g = 0; g < p->Processor.GroupCount; ++g) {
+                const GROUP_AFFINITY& ga = p->Processor.GroupMask[g];
+                for (int b = 0; b < 64; ++b) {
+                    if (!(ga.Mask & ((KAFFINITY) 1 << b))) continue;
+                    if (have_may && ga.Group == first_group && !(may & ((DWORD_PTR) 1 << b))) continue;
+                    core.cpus.push_back((int) ga.Group * 64 + b);
+                }
+            }
+            top = std::max(top, core.eff);
+            cores.push_back(std::move(core));
+        }
+        off += p->Size;
+    }
+    for (size_t k = 0; k < cores.size(); ++k)
+        for (const int c : cores[k].cpus) out.push_back({c, (int) k, cores[k].eff < top});
 #endif
     return out;
 }
@@ -691,7 +776,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         per = Q::kTmacTileM;
     } else {
         per = (n_run * n_ff) / (4 * threads);
-        per = std::clamp(per - per % kRowsStep, kRowsStep, kRowsPerTask);
+        per = std::clamp(per - per % kRowsStep, kRowsStep, cpu_gu_rows());
     }
     const int gu_tasks = (n_ff + per - 1) / per;
     // The task that finishes an expert's run quantizes its uses' rows (or builds down LUTs) for the down products:
@@ -836,7 +921,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
     }();
-    const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
+    const int d_per = any_lut_d ? Q::kTmacTileM : cpu_down_rows();
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
         const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);

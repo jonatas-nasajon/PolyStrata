@@ -6208,7 +6208,7 @@ void Engine::start_async_ranker() {
                         if (p->req_resident[i]) {
                             vc.push_back({il, e, r, pr});
                         } else if (!p->req_coming[i]) {
-                            if (r >= kSwapMin) cc.push_back({il, e, r, pr});
+                            if (r >= swap_min_) cc.push_back({il, e, r, pr});
                             else if (r >= 1.0f) oc.push_back({il, e, r, pr});
                         }
                     }
@@ -6234,7 +6234,7 @@ void Engine::start_async_ranker() {
                         if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
                         const auto& in = sc.cand[(size_t) c][ci];
                         const auto& out = sc.vict[(size_t) c][vi];
-                        if (in.recent < 2.f * out.recent + kSwapMin) continue;
+                        if (in.recent < swap_ratio_ * out.recent + swap_min_) continue;
                         const float g = in.recent - out.recent;
                         if (best < 0 || g > gain) {
                             best = c;
@@ -6346,7 +6346,7 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
             if (resident[i]) {
                 vc.push_back({il, e, r, pr});
             } else if (!coming[i]) {
-                if (r >= kSwapMin) cc.push_back({il, e, r, pr});
+                if (r >= swap_min_) cc.push_back({il, e, r, pr});
                 else if (r >= 1.0f) oc.push_back({il, e, r, pr});
             }
         }
@@ -6372,7 +6372,7 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
             if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
             const auto& in = sc.cand[(size_t) c][ci];
             const auto& victim = sc.vict[(size_t) c][vi];
-            if (in.recent < 2.f * victim.recent + kSwapMin) continue;
+            if (in.recent < swap_ratio_ * victim.recent + swap_min_) continue;
             const float g = in.recent - victim.recent;
             if (best < 0 || g > gain) {
                 best = c;
@@ -8429,7 +8429,9 @@ void Engine::init_warm_swaps() {
 }
 #endif
 
-int Engine::swap_half() const { return warm_half_ > 0 ? warm_half_ : kSwapHalf; }
+int Engine::swap_half() const {
+    return warm_half_ > 0 ? warm_half_ : swap_half_env_ > 0 ? swap_half_env_ : kSwapHalf;
+}
 
 // The cache follows what is written.  Called at the start of an eval, where nothing queued reads the cache, with
 // the number of tokens the eval writes (0 for a prompt batch).  The experts whose upload has arrived get their
@@ -8713,7 +8715,7 @@ void Engine::follow(int written) {
                 const float r = draft_boost > 1.0f ? recent_[i] * draft_boost : recent_[i];
                 const int64_t p = prior_.empty() ? 0 : prior_[i];
                 if (L.slot[(size_t) e]) put(out, {il, e, r, p}, less);
-                else if (r >= kSwapMin && !coming_[i]) put(in, {il, e, r, p}, more);
+                else if (r >= swap_min_ && !coming_[i]) put(in, {il, e, r, p}, more);
             }
         }
         trade_at_.assign((size_t) n_trade_, 0);
@@ -8724,7 +8726,7 @@ void Engine::follow(int written) {
                 const size_t k = (size_t) c * most + trade_at_[(size_t) c];
                 const Pick& in = in_[k];
                 const Pick& out = out_[k];
-                if (in.il < 0 || out.il < 0 || in.recent < 2.f * out.recent + kSwapMin) continue;
+                if (in.il < 0 || out.il < 0 || in.recent < swap_ratio_ * out.recent + swap_min_) continue;
                 if (best < 0 || in.recent - out.recent > gain) {
                     best = c;
                     gain = in.recent - out.recent;
@@ -8775,8 +8777,16 @@ void Engine::load(const Options& o) {
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.expert_swaps < -1 || opt_.expert_swaps > 256)
         throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time (-1: the default)");
-    if (opt_.window < 0 || opt_.window > 8)
-        throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
+    // STRATA_POLY_WIDE_WINDOW=1 (opt-in, default off): --window 9 to 16, kept only where the window is verified
+    // read-only with no snapshot a token (see before alloc() below); else the window is 8 again.
+    const bool wide_window = [] {
+        const char* v = std::getenv("STRATA_POLY_WIDE_WINDOW");
+        return v && v[0] == '1';
+    }();
+    if (opt_.window < 0 || opt_.window > (wide_window ? 16 : 8))
+        throw std::runtime_error(wide_window ? "a window is 1 to 16 tokens with STRATA_POLY_WIDE_WINDOW=1, or 0 for "
+                                               "the model's own"
+                                             : "a window is 1 to 8 tokens, or 0 for the model's own");
     if (opt_.partial_window != 0 && (opt_.partial_window < 2 || opt_.partial_window > kPartialWindowMax))
         throw std::runtime_error("--partial-window is 0 (off) or 2 to 8 tokens");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
@@ -9065,6 +9075,26 @@ void Engine::load(const Options& o) {
         const char* v = std::getenv("STRATA_POLY_BELL_RETAIN");
         bell_retain_ = !(v && v[0] == '0');
     }
+    // STRATA_POLY_BELL_WARM=1|2|3: the doorbell's host reads the next MoE layer's likely experts ahead while the card
+    // works (bell_warm_next()); default off.  STRATA_POLY_BELL_WARM_GUESS=last guesses with the pass before's experts
+    // in place of the pre-gate; STRATA_POLY_BELL_WARM_K (1..16, default 8) is the pre-gate's top-K of each row, and
+    // STRATA_POLY_BELL_WARM_KIB (4..1024, default 64) the bytes a prefetch task reads.
+    {
+        const char* v = std::getenv("STRATA_POLY_BELL_WARM");
+        bell_warm_ = (v && v[0] >= '1' && v[0] <= '3' && v[1] == '\0') ? v[0] - '0' : 0;
+        const char* g = std::getenv("STRATA_POLY_BELL_WARM_GUESS");
+        bell_warm_last_ = g && std::strcmp(g, "last") == 0;
+        if (const char* k = std::getenv("STRATA_POLY_BELL_WARM_K"); k && *k)
+            bell_warm_k_ = (int) std::clamp<long>(std::strtol(k, nullptr, 10), 1, 16);
+        if (const char* p = std::getenv("STRATA_POLY_BELL_WARM_KIB"); p && *p)
+            bell_warm_piece_ = (size_t) std::clamp<long>(std::strtol(p, nullptr, 10), 4, 1024) << 10;
+        if (bell_warm_)
+            std::fprintf(stderr, "strata-poly: STRATA_POLY_BELL_WARM=%d: the CPU threads %s the next MoE layer's "
+                                 "likely experts (%s) while the card works; %zu KiB a task\n",
+                         bell_warm_, bell_warm_ == 3 ? "guess (and read nothing ahead)" : "read ahead",
+                         bell_warm_last_ ? "those of the pass before" : "the next router's top-K on this input",
+                         bell_warm_piece_ >> 10);
+    }
     // STRATA_POLY_SPLIT_ELASTIC: per-stage elastic KV, startup ceilings, split adaptive swaps, doorbell retention,
     // and bounded pinned MTP row bounce across --layer-split stages (default ON, =0 rolls back cleanly).
     {
@@ -9130,6 +9160,30 @@ void Engine::load(const Options& o) {
     {
         const char* v = std::getenv("STRATA_POLY_ASYNC_SWAP");
         async_swap_ = !(v && v[0] == '0');
+    }
+    // STRATA_POLY_SWAP_HALF (1..4096 tokens), STRATA_POLY_SWAP_MIN (0.5..64 uses), STRATA_POLY_SWAP_RATIO (1..8): the
+    // swap policy's half-life, a candidate's least recent uses, and how many times its victim's (opt-in; unset, the
+    // policy is kSwapHalf, kSwapMin and 2 as before).
+    {
+        swap_half_env_ = 0;
+        swap_min_ = kSwapMin;
+        swap_ratio_ = 2.f;
+        const auto env_num = [](const char* name, double low, double high, double fallback) {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            char* end = nullptr;
+            const double x = std::strtod(v, &end);
+            if (end == v || *end || !(x >= low && x <= high))
+                throw std::invalid_argument(std::string("invalid ") + name + " (" + v + ")");
+            return x;
+        };
+        swap_half_env_ = (int) env_num("STRATA_POLY_SWAP_HALF", 1, 4096, 0);
+        swap_min_ = (float) env_num("STRATA_POLY_SWAP_MIN", 0.5, 64, kSwapMin);
+        swap_ratio_ = (float) env_num("STRATA_POLY_SWAP_RATIO", 1, 8, 2.0);
+        if (swap_half_env_ > 0 || swap_min_ != kSwapMin || swap_ratio_ != 2.f)
+            std::fprintf(stderr, "strata-poly: swap policy: recent uses halve every %d tokens, a candidate needs %.2f "
+                                 "of them and %.2fx its victim's\n",
+                         swap_half_env_ > 0 ? swap_half_env_ : kSwapHalf, swap_min_, swap_ratio_);
     }
     // STRATA_POLY_POST_CACHE_BUDGET + STRATA_POLY_EXTRA_VRAM_MIB: post-load VRAM audit before sizing expert cache.
     {
@@ -9507,6 +9561,18 @@ void Engine::load(const Options& o) {
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
+    // A window of 9 to 16 tokens (STRATA_POLY_WIDE_WINDOW=1) only where it is verified read-only: a window that
+    // snapshots its tokens' state would take up to 15 recurrent states of VRAM, and a block guess or a tree keeps 8.
+    if (opt_.window > 8) {
+        if (!ro_verify_supported() || block_guess_ || own_blocks()) {
+            std::fprintf(stderr, "strata-poly: --window %d needs the read-only verify (Qwen4, one card, no --batch) and "
+                                 "no block guess; the window is 8\n", opt_.window);
+            opt_.window = 8;
+        } else {
+            std::fprintf(stderr, "strata-poly: wide window: --window %d, verified read-only (STRATA_POLY_WIDE_WINDOW)\n",
+                         opt_.window);
+        }
+    }
     alloc();
     if (partial_window_on_ && snap_alloc_bytes_ > 0) {
         // what the wider window's snapshots take from the expert cache, against the one --window 2 holds
@@ -9952,6 +10018,7 @@ void Engine::load(const Options& o) {
     reset();
     if (opt_.lock_experts) pin_cold_buffers();
     build_mirror();
+    if (bell_warm_ && !bell_warm_last_ && bells()) bell_pregate_build();
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
     // Reserve the checkpoint and the follower's required upload buffers before any optional pinned bytes.
     if (const auto* arch = gg_->get("general.architecture"); arch && arch->s == "qwen4exp" && opt_.batch > 0) {
@@ -14992,10 +15059,20 @@ void Engine::bell_serve() {
     // A minute with neither a ring nor the card's end (a ring this thread never sees, a launch never submitted): the
     // card's waits end as on a failed job, and the call throws, where the process hung before.
     Clock::time_point moved = Clock::now();
+    bell_warm_acked_ = false;   // STRATA_POLY_BELL_WARM: the time between two passes is not the card's
     for (unsigned spins = 0;; ++spins) {
         const uint32_t r = h_bell_->ring;
         if (r != bell_seen_) {
             std::atomic_thread_fence(std::memory_order_acquire);
+            Clock::time_point t_ring{};
+            if (bell_warm_) {   // from the host's last answer to this ring: the card's time, and the read ahead's
+                t_ring = Clock::now();
+                if (bell_warm_acked_) {
+                    bell_warm_gap_us_ += std::chrono::duration<double, std::micro>(t_ring - bell_warm_ack_at_).count();
+                    ++bell_warm_gaps_;
+                    bell_warm_acked_ = false;
+                }
+            }
             if (bell_defer_) {
                 uint32_t next_r = bell_seen_ + 1;
                 if (next_r == 0) next_r = 1;
@@ -15020,6 +15097,18 @@ void Engine::bell_serve() {
             if (!async_ack) {
                 std::atomic_thread_fence(std::memory_order_release);
                 h_bell_->ack = r;
+                if (bell_warm_ && bell_chunk_rows_ == 0) {   // the card is on its way to the next ring
+                    bell_warm_ack_at_ = Clock::now();
+                    bell_warm_acked_ = true;
+                    bell_warm_job_us_ += std::chrono::duration<double, std::micro>(bell_warm_ack_at_ - t_ring).count();
+                    ++bell_warm_jobs_;
+                    try {
+                        bell_warm_next(bell_job_il_);
+                    } catch (...) {
+                        bell_unwind();
+                        throw;
+                    }
+                }
             }
             moved = Clock::now();
             continue;
@@ -15257,6 +15346,7 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
     }
     const Layer& L = layers_[(size_t) il];
     CpuExpert host[kBellJobs];
+    int32_t host_ids[kBellJobs];   // STRATA_POLY_BELL_WARM's record of them
     int n_host = 0;
 #if !defined(STRATA_GPU_METAL)
     ExpertCard::Job card2[kBellJobs];
@@ -15275,6 +15365,7 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
         }
 #endif
         const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
+        host_ids[n_host] = id;
         if (const uint8_t* m = mirror(il, (int) e))
             host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
         else
@@ -15294,6 +15385,13 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
 #else
     (void) seq;
 #endif
+    if (bell_warm_) {
+        bell_note_cold(il, host_ids, n_host, bell != h_bell_);
+        if (bell == h_bell_) {
+            bell_job_il_ = il;
+            bell_job_rows_ = rows;
+        }
+    }
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
         run_cpu_experts_pool(L, il, host, n_host, rows, hx, hcpu);
@@ -15308,6 +15406,239 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
     if (n_far > 0) ecard_->finish_into(hcpu);
 #endif
     return false;
+}
+
+// STRATA_POLY_BELL_WARM: the experts the host computes for layer il now (bell_job_one()), kept as the guess of
+// STRATA_POLY_BELL_WARM_GUESS=last at what it computes for il on the next pass; and where the layer's experts were
+// guessed, how many of these were.  `append`: the second doorbell's share of the same ring.
+void Engine::bell_note_cold(int il, const int32_t* ids, int n, bool append) {
+    if (bell_cold_.size() < layers_.size()) bell_cold_.resize(layers_.size());
+    if (il < 0 || (size_t) il >= bell_cold_.size()) return;
+    const bool judged = il == bell_warm_il_ && !append;
+    for (int j = 0; j < n; ++j) {
+        if (std::find(ids, ids + j, ids[j]) != ids + j) continue;   // an expert of two rows counts once
+        ++bell_warm_cold_all_;
+        if (!judged) continue;
+        ++bell_warm_cold_;
+        if (std::find(bell_warmed_.begin(), bell_warmed_.end(), ids[j]) != bell_warmed_.end()) ++bell_warm_used_;
+    }
+    if (judged) bell_warm_il_ = -1;
+    if (!bell_warm_last_) return;
+    std::vector<int32_t>& c = bell_cold_[(size_t) il];
+    if (!append) c.clear();
+    for (int j = 0; j < n; ++j)
+        if (std::find(c.begin(), c.end(), ids[j]) == c.end()) c.push_back(ids[j]);
+}
+
+// STRATA_POLY_BELL_WARM: the pre-gate's routers.  Every trunk MoE layer's ffn_gate_inp from the file (its pages come
+// back from the disk where the upload let them go) as Q8_0 rows on the host: a quarter of F32's bytes (Qwen4-35B-A3B:
+// 256 x 2048 a layer, 0.53 MiB, 21 MiB for 40 layers), so a guess reads half a MiB, not 2.  The card's router is
+// BF16 or F32: these scores are not its bits, and need not be, as they only choose what is read ahead.
+void Engine::bell_pregate_build() {
+    namespace Q = strata::quant;
+    bell_pg_at_.assign(layers_.size(), SIZE_MAX);
+    bell_pg_w_.clear();
+    const Q::DotKernel* dot = Q::dot_kernel(Q::Type::Q8_0, Q::default_arith());
+    const Q::ActKernel* act = Q::act_kernel(Q::Type::Q8_0, Q::default_arith());
+    bell_pg_row_ = Q::row_bytes((int) Q::Type::Q8_0, n_embd_);
+    if (!dot || !act || bell_pg_row_ == 0 || n_embd_ % 32 != 0 || n_expert_ < 1) {
+        std::fprintf(stderr, "strata-poly: STRATA_POLY_BELL_WARM: no Q8_0 dot product here for the pre-gate; the "
+                             "guess is the pass before's experts\n");
+        bell_warm_last_ = true;
+        return;
+    }
+    bell_pg_dot_ = dot->fn;
+    bell_pg_act_ = act->fn;
+    size_t moe = 0;
+    for (int il = 0; il < n_layer_ && (size_t) il < layers_.size(); ++il) moe += layers_[(size_t) il].moe ? 1 : 0;
+    bell_pg_w_.reserve(moe * (size_t) n_expert_ * bell_pg_row_);
+    std::vector<float> f((size_t) n_embd_);
+    int built = 0;
+    for (int il = 0; il < n_layer_ && (size_t) il < layers_.size(); ++il) {
+        if (!layers_[(size_t) il].moe) continue;
+        const TensorInfo* t = tensor(il, "ffn_gate_inp.weight");
+        if (!t || t->shape.size() < 2 || (int64_t) t->shape[0] != n_embd_ || (int64_t) t->shape[1] < n_expert_) continue;
+        if (t->type != 0 && !type_converts(t->type)) continue;
+        const size_t in_row = t->type == 0 ? (size_t) n_embd_ * sizeof(float) : Q::row_bytes((int) t->type, n_embd_);
+        const uint8_t* src = in_row ? home(*t).data(*t) : nullptr;
+        if (!src) continue;
+        const size_t at = bell_pg_w_.size();
+        bell_pg_w_.resize(at + (size_t) n_expert_ * bell_pg_row_);
+        for (int e = 0; e < n_expert_; ++e) {
+            type_to_floats(t->type, src + (size_t) e * in_row, f.data(), n_embd_);
+            Q::quantize_q8_0_ref(f.data(), bell_pg_w_.data() + at + (size_t) e * bell_pg_row_, n_embd_);
+        }
+        bell_pg_at_[(size_t) il] = at;
+        ++built;
+    }
+    bell_pg_mark_.assign((size_t) n_expert_, 0);
+    std::fprintf(stderr, "strata-poly: STRATA_POLY_BELL_WARM: the routers of %d MoE layers on the host as Q8_0 for "
+                         "the pre-gate (%.1f MiB), top-%d of each row\n",
+                 built, (double) bell_pg_w_.size() / (double) (1u << 20), bell_warm_k_);
+    if (built == 0) bell_warm_last_ = true;
+}
+
+namespace {
+// Brings [p, p + n) toward the cache of the thread that runs it (L2, and the L3 the cores share), without waiting
+// for it and without faulting where a page is not there.
+inline void warm_lines(const uint8_t* p, size_t n) {
+#if defined(STRATA_X86)
+    for (size_t at = 0; at < n; at += 64) _mm_prefetch(reinterpret_cast<const char*>(p + at), _MM_HINT_T1);
+#elif defined(__GNUC__) || defined(__clang__)
+    for (size_t at = 0; at < n; at += 64) __builtin_prefetch(p + at, 0, 2);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+}  // namespace
+
+// STRATA_POLY_BELL_WARM: after the host's answer to layer il's ring, while the card adds it, runs the layer's tail
+// and the next MoE layer's head, the CPU threads would only wait.  They guess the experts the next MoE layer j will
+// ask the host for: j's router on il's input (the pre-gate; the input of il's experts is in h_x_ until j's ring
+// writes its own), every row's top bell_warm_k_, every row's best first; or (GUESS=last) j's experts of the pass
+// before.  Those still outside VRAM are read ahead in pieces, every guess's gate and up first, then their downs, as
+// cpu_experts() reads them.  A task that finds the next ring in is left: the ring's own experts come first.  What
+// the ring asks for is computed as before, from the same bytes; this only changes how many of them are still in DRAM
+// then.  Nothing of it touches the card's answer: a torn copy of h_x_ (the next ring writing it meanwhile) makes a
+// worse guess, never another sum.
+void Engine::bell_warm_next(int il) {
+#if !defined(STRATA_GPU_METAL)
+    bell_warm_il_ = -1;
+    bell_warmed_.clear();
+    if (!workers_ || pool_ || ecard_ || cold_lut_active() || il < 0 || bell_defer_) return;
+    int j = il + 1;   // the next MoE layer of the trunk (the draft block's experts go through moe(), not the bell)
+    while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+    if (j >= n_layer_) return;
+    const Layer& L = layers_[(size_t) j];
+    const ExpertBell* const bell = h_bell_;
+    const uint32_t seen = bell_seen_;
+    const Clock::time_point t0 = Clock::now();
+    std::vector<int32_t>& want = bell_warmed_;
+    bool late = false;
+    if (bell_warm_last_) {
+        if ((size_t) j < bell_cold_.size())
+            for (const int32_t id : bell_cold_[(size_t) j])
+                if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id]) want.push_back(id);
+    } else if ((size_t) j < bell_pg_at_.size() && bell_pg_at_[(size_t) j] != SIZE_MAX && bell_pg_dot_ && bell_pg_act_) {
+        const int rows = std::min(bell_job_rows_, 16);
+        const size_t ne = (size_t) n_expert_, ed = (size_t) n_embd_, rb = bell_pg_row_;
+        if (rows >= 1) {
+            bell_pg_x_.resize((size_t) rows * ed);
+            std::memcpy(bell_pg_x_.data(), h_x_, (size_t) rows * ed * sizeof(float));
+            late = bell->ring != seen;   // the next ring is in: h_x_ may be its own
+        }
+        if (rows >= 1 && !late) {
+            bell_pg_xq_.resize((size_t) rows * rb);
+            for (int r = 0; r < rows; ++r)
+                bell_pg_act_(bell_pg_x_.data() + (size_t) r * ed, bell_pg_xq_.data() + (size_t) r * rb, n_embd_);
+            bell_pg_s_.resize((size_t) rows * ne);
+            const uint8_t* const w = bell_pg_w_.data() + bell_pg_at_[(size_t) j];
+            const uint8_t* const xq = bell_pg_xq_.data();
+            float* const s = bell_pg_s_.data();
+            constexpr int kPer = 16;   // experts a task: 16 tasks of 34 KiB of router for Qwen4's 256
+            workers_->run((n_expert_ + kPer - 1) / kPer, [&](int t) {
+                if (bell->ring != seen) return;
+                const int e1 = std::min(n_expert_, (t + 1) * kPer);
+                for (int e = t * kPer; e < e1; ++e)
+                    for (int r = 0; r < rows; ++r)
+                        bell_pg_dot_(n_embd_, s + (size_t) r * ne + (size_t) e, w + (size_t) e * rb, xq + (size_t) r * rb);
+            });
+            late = bell->ring != seen;
+        }
+        if (rows >= 1 && !late) {
+            // each row's k best in one pass (as pool_ahead()), then every row's best, every row's second, ...
+            const int k = std::clamp(bell_warm_k_, 1, 16);
+            int32_t top[16][16];
+            int m[16];
+            for (int r = 0; r < rows; ++r) {
+                const float* g = bell_pg_s_.data() + (size_t) r * ne;
+                int32_t* tr = top[r];
+                float best[16];
+                m[r] = 0;
+                for (int e = 0; e < n_expert_; ++e) {
+                    const float v = g[e];
+                    if (m[r] == k && v <= best[k - 1]) continue;
+                    int at = m[r] < k ? m[r]++ : k - 1;
+                    for (; at > 0 && best[at - 1] < v; --at) best[at] = best[at - 1], tr[at] = tr[at - 1];
+                    best[at] = v;
+                    tr[at] = e;
+                }
+            }
+            if (bell_pg_mark_.size() != ne) bell_pg_mark_.assign(ne, 0);
+            for (int q = 0; q < k; ++q)
+                for (int r = 0; r < rows; ++r) {
+                    if (q >= m[r]) continue;
+                    const int32_t id = top[r][q];
+                    if (bell_pg_mark_[(size_t) id] || L.slot[(size_t) id]) continue;   // twice, or in VRAM
+                    bell_pg_mark_[(size_t) id] = 1;
+                    want.push_back(id);
+                }
+            for (const int32_t id : want) bell_pg_mark_[(size_t) id] = 0;
+        }
+    }
+    if (!late && !want.empty()) {
+        bell_warm_il_ = j;
+        bell_warm_sent_ += (int64_t) want.size();
+        std::vector<WarmSpan>& pieces = bell_warm_spans_;
+        pieces.clear();
+        const size_t piece = bell_warm_piece_;
+        size_t planned = 0;
+        const auto add = [&](const uint8_t* p, size_t n) {
+            for (size_t at = 0; at < n; at += piece) pieces.push_back({p + at, std::min(piece, n - at)});
+            planned += n;
+        };
+        for (const int32_t id : want) {   // gate and up of every guess, as cpu_experts() reads them first
+            const size_t e = (size_t) id;
+            if (const uint8_t* mi = mirror(j, id)) {
+                add(mi, L.gu2());
+            } else {
+                add(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                add(L.exp_up + e * L.u_stride, L.u_bytes);
+            }
+        }
+        for (const int32_t id : want) {   // then their downs
+            const size_t e = (size_t) id;
+            if (const uint8_t* mi = mirror(j, id))
+                add(mi + L.gu2(), L.d_bytes);
+            else
+                add(L.exp_down + e * L.d_bytes, L.d_bytes);
+        }
+        bell_warm_bytes_ += (double) planned;
+        if (bell_warm_ != 3 && !pieces.empty()) {
+            std::atomic<int64_t> done{0};
+            workers_->run((int) pieces.size(), [&](int t) {
+                if (bell->ring != seen) return;   // the next ring is in
+                warm_lines(pieces[(size_t) t].p, pieces[(size_t) t].n);
+                done.fetch_add((int64_t) pieces[(size_t) t].n, std::memory_order_relaxed);
+            });
+            bell_warm_done_bytes_ += (double) done.load(std::memory_order_relaxed);
+            late = bell->ring != seen;
+        }
+    }
+    bell_warm_late_ += late ? 1 : 0;
+    bell_warm_us_ += std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+    if (bell_warm_ >= 2 && ++bell_warm_rounds_ % 8192 == 0) {
+        const double rounds = (double) bell_warm_rounds_;
+        std::fprintf(stderr,
+                     "strata-poly: bell warm (%s): %lld experts %s (%.2f GiB, %.1f%% of it before the next ring), "
+                     "%lld of them computed (%.1f%%); %.1f%% of the host's experts of those layers, %.1f%% of all "
+                     "of them, had been guessed; a ring: job %.0f us, answer to next ring %.0f us, guess and read "
+                     "%.0f us, %.1f%% cut short by the ring\n",
+                     bell_warm_last_ ? "pass before" : "pre-gate", (long long) bell_warm_sent_,
+                     bell_warm_ == 3 ? "guessed" : "read ahead", bell_warm_bytes_ / (double) (1ull << 30),
+                     bell_warm_ == 3 ? 0.0 : 100.0 * bell_warm_done_bytes_ / std::max(bell_warm_bytes_, 1.0),
+                     (long long) bell_warm_used_,
+                     100.0 * (double) bell_warm_used_ / (double) std::max<int64_t>(bell_warm_sent_, 1),
+                     100.0 * (double) bell_warm_used_ / (double) std::max<int64_t>(bell_warm_cold_, 1),
+                     100.0 * (double) bell_warm_used_ / (double) std::max<int64_t>(bell_warm_cold_all_, 1),
+                     bell_warm_job_us_ / (double) std::max<int64_t>(bell_warm_jobs_, 1),
+                     bell_warm_gap_us_ / (double) std::max<int64_t>(bell_warm_gaps_, 1), bell_warm_us_ / rounds,
+                     100.0 * (double) bell_warm_late_ / rounds);
+    }
+#else
+    (void) il;
+#endif
 }
 
 bool Engine::mapped_expert(int il, size_t e) const {
@@ -25034,7 +25365,13 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
 #if defined(STRATA_GPU_METAL)
     const bool use_ro_burst = !draft_ && t >= 2 && ro_verify_active(t);
 #else
-    const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
+    // STRATA_POLY_RO_BURST_MTP=1 (opt-in, default off): the read-only burst also for a model whose own draft block
+    // guesses (draft_), as window() already verifies read-only with it.
+    static const bool ro_burst_mtp = [] {
+        const char* v = std::getenv("STRATA_POLY_RO_BURST_MTP");
+        return v && v[0] == '1';
+    }();
+    const bool use_ro_burst = (!draft_ || ro_burst_mtp) && t >= 2 && t < kStageRows && ro_verify_active(t);
 #endif
     if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes())) {
         throw std::logic_error("burst_window: snap_ buffer too small for recurrent state backup");
@@ -25272,7 +25609,7 @@ void Engine::guess_block(int32_t token) {
     const int n = (int) std::min<int64_t>(opt_.window, opt_.max_context - pos_);
     block_n_ = 0;
     if (n < 2) return;
-    int32_t tokens[8];
+    int32_t tokens[16];   // the window's tokens (16: STRATA_POLY_WIDE_WINDOW)
     tokens[0] = token;
     std::fill(tokens + 1, tokens + n, (int32_t) block_mask());
     block_pass_ = true;

@@ -59,8 +59,12 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
-    Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
+    Want shexp_want() const override { return dense_want(kDenseShexp); }
     Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
+    // --dense-requant's classes of dense matrices; STRATA_POLY_DENSE_REQUANT_ONLY picks some of them (default: all)
+    static constexpr uint32_t kDenseHc = 1u, kDenseShexp = 2u, kDenseGdn = 4u, kDenseAttn = 8u, kDenseMtp = 16u;
+    static constexpr uint32_t kDenseAll = kDenseHc | kDenseShexp | kDenseGdn | kDenseAttn | kDenseMtp;
+    Want dense_want(uint32_t cls) const { return (dense_type_ && (dense_classes_ & cls)) ? kGuessMat : kAnyMat; }
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
@@ -1012,6 +1016,7 @@ private:
     float* d_batch_df2_step_taps_ = nullptr;
     std::vector<int64_t> df2_slot_synced_pos_;
     std::vector<int64_t> df2_slot_warm_tokens_;
+    uint32_t dense_classes_ = kDenseAll;   // STRATA_POLY_DENSE_REQUANT_ONLY (opt-in subset; default all, as before)
 };
 
 }  // namespace strata::poly

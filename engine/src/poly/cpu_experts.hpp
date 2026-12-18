@@ -33,7 +33,7 @@ public:
     void run(int n, const std::function<void(int)>& fn);
     int threads() const { return (int) th_.size() + 1; }
     /// --pin-workers: worker i (not the calling thread) runs on CPU cpus[i % size] from now on.  The workers pinned;
-    /// 0 where the system has no way to (only Linux here).
+    /// 0 where the system has no way to (Linux and Windows here).
     int pin(const std::vector<int>& cpus);
 
 private:
@@ -76,7 +76,8 @@ struct CpuSlot {
 /// and two workers do not share a core.  (Measured on an i9-12900H: workers on both threads of the P-cores were
 /// slower than one a core.)
 std::vector<int> worker_cpu_order(std::vector<CpuSlot> cpus);
-/// The CPUs this process may run on, with their cores and kinds: Linux's /sys; empty elsewhere.
+/// The CPUs this process may run on, with their cores and kinds: Linux's /sys, Windows's processor information;
+/// empty elsewhere.
 std::vector<CpuSlot> cpu_slots();
 /// A CPU list as Linux writes one ("2,4,6-9") into its numbers; false on anything else.
 bool parse_cpu_list(const std::string& s, std::vector<int>& out);

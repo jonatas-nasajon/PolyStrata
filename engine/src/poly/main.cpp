@@ -204,6 +204,17 @@ bool env_flag_truthy(const char* name) {
     return v == "1" || v == "true" || v == "yes" || v == "on";
 }
 
+// STRATA_TRACE_STDERR=1 (opt-in, with --trace-events / STRATA_TRACE_EVENTS=1): the TTRACE lines go to stderr in
+// place of stdout.  A server that does not know them (an older terminal) drops them from stdout, where they share the
+// pipe with the answers; the engine's stderr is its log.  The decode windows also count their passes (window() and
+// the one-token eval()s) and the rows those passes carried.
+bool ttrace_stderr() {
+    static const bool on = env_flag_truthy("STRATA_TRACE_STDERR");
+    return on;
+}
+
+FILE* ttrace_out() { return ttrace_stderr() ? stderr : stdout; }
+
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
                        const strata::poly::Stats& prev, const char* extra_fields) {
     const int64_t gpu_exp = std::max<int64_t>(0, cur.gpu_experts - prev.gpu_experts);
@@ -222,7 +233,7 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
         std::snprintf(warm, sizeof(warm), ",\"warm_pin_swaps\":%lld", (long long) (cur.warm_pin_swaps - prev.warm_pin_swaps));
     const double rw_ms = std::max(0.0, cur.route_wait_ms - prev.route_wait_ms);
     const double sw_ms = std::max(0.0, cur.stage_wait_ms - prev.stage_wait_ms);
-    std::printf(
+    std::fprintf(ttrace_out(),
         "TTRACE {\"kind\":\"%s\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
         "\"gpu_experts\":%lld,\"cpu_experts\":%lld,\"tmac_cpu_experts\":%lld,"
         "\"batch_cached\":%lld,\"batch_staged\":%lld,\"swapped_experts\":%lld,"
@@ -232,6 +243,7 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
         (long long) b_cached, (long long) b_staged, (long long) swapped, (long long) a_sent, (long long) a_used,
         (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms, warm,
         (extra_fields && *extra_fields) ? "," : "", extra_fields ? extra_fields : "");
+    if (ttrace_stderr()) std::fflush(stderr);
 }
 
 // serve() saves the experts' use after its first answer and then after an answer when the last save is this long
@@ -1199,7 +1211,7 @@ struct Session {
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
         if (trace_events && r.resume > 0) {
-            std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
+            std::fprintf(ttrace_out(), "TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
                         "\"reused\":%lld,\"prompt_tokens\":%lld}\n",
                         (long long) unix_ms_now(), resume_ms, (long long) r.resume, (long long) n);
             std::fflush(stdout);
@@ -1332,6 +1344,7 @@ struct Session {
         int64_t dec_win_tok0 = 0;
         int64_t dec_win_doff0 = 0;
         int64_t dec_win_dacc0 = 0;
+        int64_t dec_passes = 0, dec_rows = 0, dec_win_passes0 = 0, dec_win_rows0 = 0;   // STRATA_TRACE_STDERR
         const auto flush_decode_window = [&](bool force) {
             if (!trace_events || max_new <= 1) return;
             const double wms = ms_since(dec_win_t0);
@@ -1341,15 +1354,19 @@ struct Session {
             const int64_t ddoff = r.guessed - dec_win_doff0;
             const int64_t ddacc = r.guessed_right - dec_win_dacc0;
             const strata::poly::Stats cur = engine.stats();
-            char extra[256];
-            const int used = std::snprintf(extra, sizeof(extra),
-                                           "\"tokens\":%lld,\"total_generated\":%lld,"
-                                           "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
-                                           (long long) dtok, (long long) r.produced,
-                                           (long long) ddoff, (long long) ddacc);
-            if (wide.active() && used > 0 && used < (int) sizeof(extra))
-                std::snprintf(extra + used, sizeof(extra) - (size_t) used, ",\"wide_cap\":%d,\"wide_backoffs\":%lld",
-                              wide.cap(), wide.backoffs());
+            char extra[320];
+            int used = std::snprintf(extra, sizeof(extra), "\"tokens\":%lld,\"total_generated\":%lld,"
+                                      "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                                      (long long) dtok, (long long) r.produced,
+                                      (long long) ddoff, (long long) ddacc);
+            if (wide.active() && used > 0 && used < (int) sizeof(extra)) {
+                const int more = std::snprintf(extra + used, sizeof(extra) - (size_t) used,
+                                               ",\"wide_cap\":%d,\"wide_backoffs\":%lld", wide.cap(), wide.backoffs());
+                used = more > 0 ? used + more : used;
+            }
+            if (ttrace_stderr() && used > 0 && used < (int) sizeof(extra))
+                std::snprintf(extra + used, sizeof(extra) - (size_t) used, ",\"passes\":%lld,\"pass_rows\":%lld",
+                              (long long) (dec_passes - dec_win_passes0), (long long) (dec_rows - dec_win_rows0));
             emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, dec_win_st, extra);
             std::fflush(stdout);
             dec_win_t0 = Clock::now();
@@ -1357,6 +1374,8 @@ struct Session {
             dec_win_tok0 = r.produced;
             dec_win_doff0 = r.guessed;
             dec_win_dacc0 = r.guessed_right;
+            dec_win_passes0 = dec_passes;
+            dec_win_rows0 = dec_rows;
         };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
@@ -1991,6 +2010,7 @@ struct Session {
                     engine.clear_fused_draft();
                     if (card_picks) engine.eval_picks(grammar != nullptr);
                     engine.eval(&t, 1, true);
+                    ++dec_passes, ++dec_rows;
                     kept.read(&t, 1);
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
@@ -2167,6 +2187,7 @@ struct Session {
                 while (true) {
                     try {
                         engine.window(w, use.t, active_tree);
+                        ++dec_passes, dec_rows += use.t;
                         break;
                     } catch (const std::exception& e) {
                         const std::string msg = e.what();
@@ -2189,6 +2210,7 @@ struct Session {
                             engine.clear_fused_draft();
                             if (card_picks) engine.eval_picks(grammar != nullptr);
                             engine.eval(&t, 1, true);
+                            ++dec_passes, ++dec_rows;
                             kept.read(&t, 1);
                             t = card_picks ? pick_picked_eval() : pick(engine.logits());
                             policy.observe(false, 1, 0, 0, count(1, 1));

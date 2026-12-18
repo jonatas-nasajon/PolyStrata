@@ -2402,7 +2402,7 @@ protected:
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    int32_t win_tok_[16] = {};          ///< the window's tokens, for keep() (16: STRATA_POLY_WIDE_WINDOW)
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
@@ -2456,9 +2456,9 @@ protected:
         double ms = 0;           ///< what a window took this way, the later ones counting for more
         int n = 0;               ///< how many were timed
     };
-    Way way_[2][9];              ///< [in halves][the window's tokens]
-    int way_calls_[9] = {};      ///< windows of each size since the way behind had one
-    int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
+    Way way_[2][17];             ///< [in halves][the window's tokens] (to 16: STRATA_POLY_WIDE_WINDOW)
+    int way_calls_[17] = {};     ///< windows of each size since the way behind had one
+    int way_backoff_[17] = {};   ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     const float* wlogits_host_ = nullptr;               ///< host-readable wlogits_ view (Metal UMA or h_wlogits_)
@@ -2584,6 +2584,46 @@ protected:
     bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1: allow multi-row GPU doorbell
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
+    // STRATA_POLY_BELL_WARM (opt-in, default off): once the host has answered a layer's ring, while the card adds the
+    // answer and runs the layer's tail and the next MoE layer's head, the CPU threads have nothing to do.  They read
+    // ahead (prefetch into the caches) the experts outside VRAM the next MoE layer's ring will likely ask for.  The
+    // guess is that layer's router on this layer's input (the pre-gate: a Q8_0 host copy of every trunk router times
+    // the rows the ring left in h_x_), or with STRATA_POLY_BELL_WARM_GUESS=last the experts the host computed for that
+    // layer on the pass before.  It changes when bytes are read, never what is computed.  1 = on; 2 = on and a line
+    // of counts to stderr now and then; 3 = the guess and its counts, with nothing read ahead (the A/B's control).
+    int bell_warm_ = 0;
+    bool bell_warm_last_ = false;                 ///< STRATA_POLY_BELL_WARM_GUESS=last: the pass before's experts
+    int bell_warm_k_ = 8;                         ///< STRATA_POLY_BELL_WARM_K: the next router's top-K of each row
+    size_t bell_warm_piece_ = size_t(64) << 10;   ///< STRATA_POLY_BELL_WARM_KIB: the bytes a prefetch task reads
+    int bell_job_il_ = -1;                        ///< the layer of the ring bell_job_one() answered last
+    int bell_job_rows_ = 0;                       ///< and its rows (their inputs are in h_x_ until the next ring)
+    int bell_warm_il_ = -1;                       ///< the layer bell_warm_next() guessed for, until its ring
+    std::vector<std::vector<int32_t>> bell_cold_; ///< per layer: the experts the host computed for its last ring
+    std::vector<int32_t> bell_warmed_;            ///< the experts of bell_warm_il_ guessed (and read ahead)
+    struct WarmSpan {
+        const uint8_t* p;
+        size_t n;
+    };
+    std::vector<WarmSpan> bell_warm_spans_;       ///< bell_warm_next()'s pieces, kept to reuse
+    std::vector<uint8_t> bell_pg_w_;              ///< the pre-gate: every trunk MoE layer's router as Q8_0 rows
+    std::vector<size_t> bell_pg_at_;              ///< per layer: its router's offset in bell_pg_w_, SIZE_MAX for none
+    size_t bell_pg_row_ = 0;                      ///< bytes of a Q8_0 row of n_embd_ values
+    void (*bell_pg_dot_)(int, float*, const void*, const void*) = nullptr;   ///< Q8_0 x Q8_0
+    void (*bell_pg_act_)(const float*, void*, int64_t) = nullptr;           ///< floats -> Q8_0
+    std::vector<float> bell_pg_x_;                ///< the ring's inputs, copied from h_x_
+    std::vector<uint8_t> bell_pg_xq_;             ///< the same as Q8_0
+    std::vector<float> bell_pg_s_;                ///< the next router's scores, rows x n_expert_
+    std::vector<uint8_t> bell_pg_mark_;           ///< per expert: guessed already this round
+    std::chrono::steady_clock::time_point bell_warm_ack_at_{};   ///< when the host last answered a ring
+    bool bell_warm_acked_ = false;                ///< and that the card has not rung since, in this bell_serve()
+    int64_t bell_warm_sent_ = 0, bell_warm_used_ = 0, bell_warm_cold_ = 0, bell_warm_cold_all_ = 0;
+    int64_t bell_warm_late_ = 0, bell_warm_gaps_ = 0, bell_warm_jobs_ = 0;
+    double bell_warm_bytes_ = 0, bell_warm_done_bytes_ = 0;
+    double bell_warm_gap_us_ = 0, bell_warm_us_ = 0, bell_warm_job_us_ = 0;
+    uint32_t bell_warm_rounds_ = 0;
+    void bell_pregate_build();
+    void bell_warm_next(int il);
+    void bell_note_cold(int il, const int32_t* ids, int n, bool append);
     virtual bool bell_on(int n) const;
     bool bell_pending() const noexcept { return bell_pending_; }
     /// Drain any pending doorbell rings on st_ before synchronizing the compute stream (#419).
@@ -2889,6 +2929,13 @@ protected:
     size_t pre_alloc_dmtp_bytes_ = 0;     ///< VRAM already allocated for DMTP before fill_expert_cache()
     size_t pre_alloc_screen_bytes_ = 0;   ///< VRAM already allocated for DraftHeadScreen before fill_expert_cache()
     bool async_swap_ = true;              ///< STRATA_POLY_ASYNC_SWAP (default ON: single-scan + overlapped ranker)
+    // The swap policy's numbers (runtime.hpp), each changeable by env for every family and mode (opt-in; unset, the
+    // policy is the constants'): STRATA_POLY_SWAP_HALF the tokens over which recent uses halve (kSwapHalf; under
+    // STRATA_POLY_WARM_SWAP_HALF, which --batch reads, and a family's own swap_half()), STRATA_POLY_SWAP_MIN the
+    // recent uses a candidate needs (kSwapMin), STRATA_POLY_SWAP_RATIO how many times the victim's it needs (2).
+    int swap_half_env_ = 0;
+    float swap_min_ = 2.f;                ///< kSwapMin unless STRATA_POLY_SWAP_MIN
+    float swap_ratio_ = 2.f;              ///< 2 unless STRATA_POLY_SWAP_RATIO
     struct SwapPair {
         int in_il = -1, in_e = 0, out_il = -1, out_e = 0;
         float gain = 0.f;
